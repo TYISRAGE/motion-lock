@@ -73,6 +73,8 @@ td.num{font-family:var(--mono);text-align:right;white-space:nowrap}
 th.num{text-align:right}
 th.main{color:var(--accent)}
 textarea{width:100%;min-height:120px;font:12px var(--mono);border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);padding:8px}
+.hint{font-size:13px;line-height:1.45;color:var(--bad);font-weight:600}
+.hint:empty{display:none}
 .hidden{display:none}
 @media (prefers-reduced-motion: reduce){.bar>i,.meter>i{transition:none}}
 </style>
@@ -110,6 +112,7 @@ textarea{width:100%;min-height:120px;font:12px var(--mono);border-radius:10px;bo
       <label><input type="radio" name="dur" value="120">120 s</label>
     </div>
     <button id="trainBtn" class="primary" type="button" disabled>Record my motion + sound</button>
+    <p class="hint" id="trainHint" aria-live="polite"></p>
     <div class="bar" aria-hidden="true"><i id="trainBar"></i></div>
     <p class="meta" id="trainMeta">No recording yet.</p>
   </section>
@@ -126,6 +129,7 @@ textarea{width:100%;min-height:120px;font:12px var(--mono);border-radius:10px;bo
       <button id="protBtn" class="primary" type="button" disabled>Start protecting</button>
       <button id="unlockBtn" type="button" class="hidden">Unlock (I'm the owner)</button>
     </div>
+    <p class="hint" id="protHint" aria-live="polite"></p>
     <div>
       <label for="sens" class="meta">Strictness: <b id="sensVal">normal</b></label>
       <input id="sens" type="range" min="0.6" max="1.6" step="0.1" value="1.0" style="width:100%" aria-describedby="sensVal">
@@ -141,11 +145,12 @@ textarea{width:100%;min-height:120px;font:12px var(--mono);border-radius:10px;bo
   <section class="card" aria-labelledby="h4s">
     <div class="step"><span class="n">4</span><h2 id="h4s">Measure accuracy</h2></div>
     <p class="meta">While protecting, tell the app who really has the phone. Tap "Someone else" and hand it over right away; let them use it for at least 30 seconds. Tap "Me" when you get it back.</p>
-    <div class="chips" role="radiogroup" aria-label="Who has the phone right now">
+    <div class="chips" id="whoChips" role="radiogroup" aria-label="Who has the phone right now">
       <label><input type="radio" name="who" value="" checked disabled>Not testing</label>
       <label><input type="radio" name="who" value="owner" disabled>Me</label>
       <label><input type="radio" name="who" value="other" disabled>Someone else</label>
     </div>
+    <p class="hint" id="evalHint" aria-live="polite"></p>
     <p class="meta" id="evalMeta">Start protecting to begin.</p>
     <table>
       <thead><tr><th></th><th class="num">Result</th></tr></thead>
@@ -293,7 +298,7 @@ const S = {
   trace:[], sens:1, models:null, trainX:[], rec:null, log:[], wake:null, windows:[],
   learned:[], learnTick:0, tr:{}, who:'', ev:null, lastWinT:0, unsaved:0
 };
-const SND = { on:false, ctx:null, stream:null, an:null, td:null, fd:null, frames:[], timer:null, level:0, last:0 };
+const SND = { on:false, ctx:null, stream:null, an:null, td:null, fd:null, frames:[], timer:null, level:0, last:0, muted:false };
 function logEvt(m){ S.log.push(new Date().toLocaleTimeString() + '  ' + m); }
 function durSel(){ return Number(document.querySelector('input[name=dur]:checked').value); }
 function personVal(){ return ($('person').value.trim() || 'unnamed'); }
@@ -304,7 +309,7 @@ function emptyEval(){
   TRACKERS.forEach(t => per[t.id] = { on:0, oa:0, xn:0, xa:0, falseLocks:0, caught:0, missed:0, times:[] });
   return { per, ownerMs:0, otherMs:0, handovers:0, otherStart:0, labelAt:0 };
 }
-function resetTrackers(){ TRACKERS.forEach(t => S.tr[t.id] = { trust:100, locked:false, ratio:0, caughtSeg:false }); }
+function resetTrackers(keepSeg){ TRACKERS.forEach(t => S.tr[t.id] = { trust:100, locked:false, ratio:0, caughtSeg: !!(keepSeg && S.tr[t.id] && S.tr[t.id].caughtSeg) }); }
 S.ev = emptyEval(); resetTrackers();
 
 function onMotion(e){
@@ -333,7 +338,8 @@ function onMotion(e){
 }
 
 function recordWindow(phase, win){
-  S.windows.push({ time:new Date().toISOString(), person:personVal(), session:sessionVal(), phase, m:win.m, s:win.s });
+  const r5 = v => Math.round(v*1e5)/1e5;
+  S.windows.push({ time:new Date().toISOString(), person:personVal(), session:sessionVal(), phase, m:win.m.map(r5), s:win.s.map(r5) });
 }
 
 function onWindow(win, t){
@@ -410,7 +416,7 @@ function tick(){
 function finishRec(){
   S.rec = null; S.active = false;
   if(S.trainX.length < 20){
-    $('trainMeta').textContent = 'Only ' + S.trainX.length + ' usable windows. Keep the phone moving and try a longer recording.';
+    $('trainMeta').textContent = 'Only ' + S.trainX.length + ' usable windows. Keep the phone moving the whole time, check the microphone says On, and try again (60 s works best).';
     logEvt('Training failed: ' + S.trainX.length + ' windows');
   } else {
     const combined = trainModel(S.trainX.map(w => w.m.concat(w.s)));
@@ -442,7 +448,7 @@ function stopProtect(){
   logEvt('Protecting off'); refreshUI(); renderTrust(); renderEval();
 }
 function unlock(){
-  resetTrackers(); logEvt('Owner unlocked');
+  resetTrackers(true); logEvt('Owner unlocked');
   renderTrust(); renderEval();
 }
 function setWho(v){
@@ -500,8 +506,23 @@ function renderEval(){
   else if(S.who === 'owner') meta.textContent = 'You have it. ' + ownerMin.toFixed(1) + ' min of owner time recorded. Longer is better for the false-lock number.';
   else meta.textContent = 'Protecting. Pick "Me" or "Someone else" to start measuring.';
 }
+// plain-language reason a button is greyed out ('' = it works)
+function blockedReason(what){
+  if(!S.listening) return 'Tap "Enable motion + microphone" in step 1 first.';
+  if(!S.live) return 'No motion readings yet. Allow motion access, or reload the page and tap Enable again.';
+  if(!SND.on) return 'The microphone is off. Tap "Enable motion + microphone" in step 1 again.';
+  if(sndPaused()) return 'iOS paused the microphone. Tap anywhere on the page to wake it.';
+  if(S.rec) return 'Wait for the recording to finish.';
+  if(what === 'train') return S.protecting ? 'Stop protecting first to record again.' : '';
+  if(!S.models) return 'Teach it you in step 2 first.';
+  if(what === 'who' && !S.protecting) return 'These work only while protecting. Tap "Start protecting" in step 3 first.';
+  return '';
+}
 function refreshUI(){
   const busy = !!S.rec, ready = S.live && SND.on && !busy;
+  $('trainHint').textContent = blockedReason('train');
+  $('protHint').textContent = S.protecting ? '' : blockedReason('protect');
+  $('evalHint').textContent = S.protecting ? '' : (S.evalTapped ? blockedReason('who') : '');
   $('trainBtn').disabled = !ready || S.protecting;
   $('protBtn').disabled = !(ready && S.models);
   $('protBtn').textContent = S.protecting ? 'Stop protecting' : 'Start protecting';
@@ -556,7 +577,15 @@ async function enableSensors(){
 async function requestWake(){
   try{ if('wakeLock' in navigator && !S.wake){ S.wake = await navigator.wakeLock.request('screen'); S.wake.addEventListener('release', () => { S.wake = null; }); } }catch(e){}
 }
-document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible' && S.listening) requestWake(); });
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState !== 'visible') return;
+  if(S.listening) requestWake();
+  if(SND.ctx && SND.ctx.state !== 'running') SND.ctx.resume().catch(() => {});
+  for(const key in S.buf) S.buf[key].length = 0; SND.frames.length = 0; S.lastWinT = 0; // start fresh, don't score across the gap
+  renderMic();
+});
+// iOS may only allow resuming audio from a tap
+document.addEventListener('touchend', () => { if(SND.ctx && SND.ctx.state !== 'running') SND.ctx.resume().catch(() => {}); }, { passive:true });
 
 // ---------- microphone ----------
 async function startMic(ctx){
@@ -571,15 +600,26 @@ async function startMic(ctx){
     ctx.createMediaStreamSource(stream).connect(an); // analysed only, never played back or recorded
     Object.assign(SND, { on:true, ctx, stream, an, td:new Float32Array(an.fftSize), fd:new Float32Array(an.frequencyBinCount), frames:[] });
     SND.timer = setInterval(sampleSound, 50);
-    stream.getAudioTracks().forEach(tr => tr.addEventListener('ended', stopMic));
-    pill.textContent = 'On'; pill.className = 'pill on';
-    meta.textContent = 'Listening. Only loudness and pitch summaries are kept.';
+    stream.getAudioTracks().forEach(tr => {
+      tr.addEventListener('ended', stopMic);
+      tr.addEventListener('mute', () => { SND.muted = true; renderMic(); });
+      tr.addEventListener('unmute', () => { SND.muted = false; renderMic(); });
+    });
+    ctx.onstatechange = () => { if(ctx.state !== 'running' && document.visibilityState === 'visible') ctx.resume().catch(() => {}); renderMic(); };
+    renderMic();
     logEvt('Microphone on');
   } catch(err){
     const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
     meta.textContent = denied ? 'Microphone access was denied, and the app needs it. In Settings > Apps > Safari > Microphone choose Ask or Allow, then reload this page and tap Enable again.' : 'Could not start microphone: ' + (err && err.message ? err.message : err);
     pill.textContent = denied ? 'Denied' : 'Error'; pill.className = 'pill warn';
   }
+  refreshUI();
+}
+function renderMic(){
+  if(!SND.on) return;
+  const pill = $('micPill'), meta = $('micMeta');
+  if(sndPaused()){ pill.textContent = 'Paused'; pill.className = 'pill warn'; meta.textContent = 'iOS paused the microphone. Checking waits until it comes back (tap the page if it does not).'; }
+  else { pill.textContent = 'On'; pill.className = 'pill on'; meta.textContent = 'Listening. Only loudness and pitch summaries are kept.'; }
   refreshUI();
 }
 function stopMic(){
@@ -589,15 +629,17 @@ function stopMic(){
   clearInterval(SND.timer);
   try{ SND.stream.getTracks().forEach(tr => tr.stop()); }catch(e){}
   try{ SND.ctx.close(); }catch(e){}
-  Object.assign(SND, { on:false, ctx:null, stream:null, an:null, frames:[], timer:null, level:0, last:0 });
+  Object.assign(SND, { on:false, ctx:null, stream:null, an:null, frames:[], timer:null, level:0, last:0, muted:false });
   $('micPill').textContent = 'Off'; $('micPill').className = 'pill';
   $('micMeta').textContent = 'The microphone stopped (another app may have taken it). Tap Enable motion + microphone to restart.';
   $('micLevel').style.width = '0';
   logEvt('Microphone stopped');
   refreshUI();
 }
+function sndPaused(){ return !SND.ctx || SND.ctx.state !== 'running' || SND.muted; }
 function sampleSound(){
   const an = SND.an; if(!an) return;
+  if(sndPaused()){ SND.frames.length = 0; $('micLevel').style.width = '0'; return; } // iOS paused the mic: don't score silence
   const now = performance.now(); if(now - SND.last < 45) return; SND.last = now;
   an.getFloatTimeDomainData(SND.td);
   let ss = 0; for(let i=0;i<SND.td.length;i++) ss += SND.td[i]*SND.td[i];
@@ -635,7 +677,7 @@ function drawTrace(){
     g.stroke();
     $('sensorMeta').textContent = S.rateT.length + ' readings per second. Trace shows acceleration strength over the last 4 seconds.';
   }
-  if(S.protecting && S.who === 'other') renderEval();
+  if(S.protecting && S.who === 'other' && performance.now() - (S.lastEvalDraw || 0) > 500){ S.lastEvalDraw = performance.now(); renderEval(); }
   requestAnimationFrame(drawTrace);
 }
 
@@ -724,6 +766,7 @@ $('protBtn').addEventListener('click', () => S.protecting ? stopProtect() : star
 $('unlockBtn').addEventListener('click', unlock);
 $('forgetBtn').addEventListener('click', () => { if(!confirm('Forget the ' + S.learned.length + ' windows it learned? Your original training is kept.')) return; S.learned = []; saveLearned(); logEvt('Learning cleared'); refreshUI(); renderTrust(); });
 document.querySelectorAll('input[name=who]').forEach(i => i.addEventListener('change', e => { if(e.target.checked) setWho(e.target.value); }));
+$('whoChips').addEventListener('click', () => { if(!S.protecting){ S.evalTapped = true; refreshUI(); } });
 $('resetEval').addEventListener('click', () => { if(S.who) setWho(''); S.ev = emptyEval(); renderEval(); $('evalMeta').textContent = 'Results cleared.'; });
 $('sens').addEventListener('input', e => { S.sens = Number(e.target.value); $('sensVal').textContent = S.sens === 1 ? 'normal' : (S.sens < 1 ? 'stricter (' : 'more forgiving (') + S.sens.toFixed(1) + 'x)'; });
 $('person').addEventListener('input', saveLabels);
