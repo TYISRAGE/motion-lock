@@ -126,7 +126,6 @@ textarea{width:100%;min-height:120px;font:12px var(--mono);border-radius:10px;bo
     </div>
     <p class="meta">Checks every half second. Trust goes up while your motion and sound match and down when they don't. It is built to be sure rather than fast: one odd step barely moves it, and it takes about 10 to 20 seconds of someone else to lock. If the device is lying still, like on a table, checking pauses and trust stays where it is.</p>
     <div class="row">
-      <button id="protBtn" class="primary" type="button" disabled>Start protecting</button>
       <button id="unlockBtn" type="button" class="hidden">Unlock (I'm the owner)</button>
     </div>
     <p class="hint" id="protHint" aria-live="polite"></p>
@@ -306,7 +305,7 @@ const S = {
   listening:false, live:false, active:false, protecting:false,
   buf:{t:[],ax:[],ay:[],az:[],gx:[],gy:[],gz:[]}, lastEmit:0, rateT:[],
   trace:[], models:null, trainX:[], rec:null, log:[], wake:null, windows:[],
-  learned:[], learnTick:0, tr:null, still:{ rest:false, endAt:-1e9 }, held:[], autoDone:false, protAt:0, skipped:0
+  learned:[], learnTick:0, tr:null, still:{ rest:false, endAt:-1e9 }, held:[], protAt:0, skipped:0
 };
 const SND = { on:false, ctx:null, stream:null, an:null, td:null, fd:null, frames:[], timer:null, level:0, last:0, muted:false };
 function logEvt(m){ S.log.push(new Date().toLocaleTimeString() + '  ' + m); }
@@ -368,6 +367,7 @@ function onWindow(win){
   st.trust = trustStep(st.trust, st.ratio);
   if(!st.locked && st.trust < TRUST_LOCK){
     st.locked = true;
+    refreshUI();
     logEvt('Locked (trust below ' + TRUST_LOCK + '), ' + ((performance.now() - S.protAt)/1000).toFixed(0) + ' s after checking started');
   }
   // keep learning the owner: only confident matches while trust is high, and only every few windows (uncapped distance)
@@ -380,10 +380,12 @@ function onWindow(win){
 
 // ---------- training ----------
 function startRec(kind, dur){
+  if(S.rec || S.tr.locked) return;
+  if(S.models && !confirm('Record again? If it works, it replaces your current model and what it learned.')) return;
   stopProtect();
   S.rec = { kind, dur, begin: performance.now() + 3000, started:false };
   S.active = false; S.trainX = []; S.skipped = 0;
-  refreshUI();
+  refreshUI(); renderTrust();
 }
 function tick(){
   const rec = S.rec; if(!rec) return;
@@ -403,7 +405,6 @@ function tick(){
 function finishRec(){
   S.held.forEach(onWindow); S.held = [];
   S.rec = null; S.active = false;
-  let trained = false;
   if(S.trainX.length < 20){
     $('trainMeta').textContent = 'Only ' + S.trainX.length + ' usable windows' + (S.skipped ? ' (' + S.skipped + ' skipped because it was lying still)' : '') + '. Keep the phone moving the whole time, check the microphone says On, and try again (60 s works best).';
     logEvt('Training failed: ' + S.trainX.length + ' windows');
@@ -411,7 +412,7 @@ function finishRec(){
     const combined = trainModel(S.trainX.map(w => w.m.concat(w.s)));
     S.models = { combined };
     S.learned = []; saveLearned();
-    resetTrust(); trained = true;
+    resetTrust();
     saveModel();
     $('trainMeta').textContent = 'Trained on ' + combined.n + ' windows of motion + sound' + (S.skipped ? ' (' + S.skipped + ' skipped while lying still)' : '') + '.';
     logEvt('Trained on ' + combined.n + ' windows, limit ' + combined.thr.toFixed(3));
@@ -419,26 +420,26 @@ function finishRec(){
   $('trainBar').style.width = '100%';
   saveWindows();
   refreshUI(); renderTrust();
-  if(trained) startProtect(); // checking runs continuously from here
+  startProtect(); // checking runs from here; after a failed recording it goes back to the old model and the same trust
 }
 
 // ---------- protect ----------
 function startProtect(){
   if(!S.models || !SND.on || S.protecting) return;
-  S.protecting = true; S.autoDone = true; S.protAt = performance.now(); resetTrust(); resetRest();
+  S.protecting = true; S.protAt = performance.now(); resetRest(); // keeps the current trust, so stopping and restarting cannot clear it
   for(const key in S.buf) S.buf[key].length = 0;
   S.lastEmit = performance.now(); S.active = true;
-  logEvt('Protecting on'); refreshUI(); renderTrust();
+  logEvt('Checking on'); refreshUI(); renderTrust();
 }
-// a saved model starts checking as soon as the sensors are on; after that Stop is respected
-function autoProtect(){ if(!S.autoDone && S.models && S.live && SND.on && !S.rec) startProtect(); }
+// a saved model starts checking as soon as the sensors are on
+function autoProtect(){ if(S.models && S.live && SND.on && !S.rec) startProtect(); }
 function stopProtect(){
   if(!S.protecting) return;
   S.protecting = false; if(!S.rec) S.active = false;
   S.held = []; saveLearned();
-  logEvt('Protecting off'); refreshUI(); renderTrust();
+  logEvt('Checking off'); refreshUI(); renderTrust();
 }
-function unlock(){ resetTrust(); logEvt('Owner unlocked'); renderTrust(); }
+function unlock(){ resetTrust(); logEvt('Owner unlocked'); refreshUI(); renderTrust(); }
 
 // ---------- render ----------
 function renderTrust(){
@@ -448,7 +449,7 @@ function renderTrust(){
   $('unlockBtn').classList.toggle('hidden', !(S.protecting && st.locked));
   const pp = $('protPill');
   if(!S.models){ v.innerHTML = '<b>No model yet</b><span>Teach it you first.</span>'; fill.style.width = '0'; pp.textContent = 'Off'; pp.className = 'pill'; return; }
-  if(!S.protecting){ v.innerHTML = '<b>Ready</b><span>Start protecting to begin checking.</span>'; fill.style.width = '0'; pp.textContent = 'Off'; pp.className = 'pill'; return; }
+  if(!S.protecting){ v.innerHTML = '<b>Not checking</b><span>' + (S.rec ? 'Recording. Checking starts when it ends.' : 'Turn on the sensors in step 1 to begin.') + '</span>'; fill.style.width = '0'; pp.textContent = 'Off'; pp.className = 'pill'; return; }
   const trust = Math.round(st.trust);
   fill.style.width = trust + '%';
   if(st.locked){
@@ -471,7 +472,7 @@ function blockedReason(what){
   if(!SND.on) return 'The microphone is off. Tap "Enable motion + microphone" in step 1 again.';
   if(sndPaused()) return 'iOS paused the microphone. Tap anywhere on the page to wake it.';
   if(S.rec) return 'Wait for the recording to finish.';
-  if(what === 'train') return S.protecting ? 'Stop protecting first to record again.' : '';
+  if(what === 'train') return S.tr.locked ? 'Locked. Unlock first to record again.' : '';
   if(!S.models) return 'Teach it you in step 2 first.';
   return '';
 }
@@ -479,9 +480,7 @@ function refreshUI(){
   const busy = !!S.rec, ready = S.live && SND.on && !busy;
   $('trainHint').textContent = blockedReason('train');
   $('protHint').textContent = S.protecting ? '' : blockedReason('protect');
-  $('trainBtn').disabled = !ready || S.protecting;
-  $('protBtn').disabled = !(ready && S.models);
-  $('protBtn').textContent = S.protecting ? 'Stop protecting' : 'Start protecting';
+  $('trainBtn').disabled = !ready || S.tr.locked;
   $('person').disabled = busy; $('session').disabled = busy;
   $('csvBtn').disabled = !S.windows.length;
   $('clearBtn').disabled = !S.windows.length || busy;
@@ -710,7 +709,6 @@ function clearData(){
 // ---------- wire up ----------
 $('enableBtn').addEventListener('click', enableSensors);
 $('trainBtn').addEventListener('click', () => startRec('train', durSel()));
-$('protBtn').addEventListener('click', () => S.protecting ? stopProtect() : startProtect());
 $('unlockBtn').addEventListener('click', unlock);
 $('forgetBtn').addEventListener('click', () => { if(!confirm('Forget the ' + S.learned.length + ' windows it learned? Your original training is kept.')) return; S.learned = []; saveLearned(); logEvt('Learning cleared'); refreshUI(); renderTrust(); });
 $('person').addEventListener('input', saveLabels);
