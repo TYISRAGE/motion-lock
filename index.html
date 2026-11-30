@@ -305,7 +305,7 @@ const S = {
   listening:false, live:false, active:false, protecting:false,
   buf:{t:[],ax:[],ay:[],az:[],gx:[],gy:[],gz:[]}, lastEmit:0, rateT:[],
   trace:[], models:null, trainX:[], rec:null, log:[], wake:null, windows:[],
-  learned:[], learnTick:0, tr:null, still:{ rest:false, endAt:-1e9 }, held:[], protAt:0, skipped:0
+  learned:[], learnTick:0, tr:null, still:{ rest:false, endAt:-1e9 }, held:[], confirmRec:false, lastScored:0, protAt:0, skipped:0
 };
 const SND = { on:false, ctx:null, stream:null, an:null, td:null, fd:null, frames:[], timer:null, level:0, last:0, muted:false };
 function logEvt(m){ S.log.push(new Date().toLocaleTimeString() + '  ' + m); }
@@ -343,6 +343,7 @@ function onMotion(e){
     if(!m || !SND.on) return;
     const s = soundFeatures(SND.frames, w.t[0], t);
     if(!s) return; // skip windows without enough sound frames
+    S.lastScored = performance.now();
     S.held.push({ m, s }); // wait 1.5 s before using a window, in case the device turns out to be at rest
     if(S.held.length > HOLD_WINDOWS) onWindow(S.held.shift());
   }
@@ -379,9 +380,16 @@ function onWindow(win){
 }
 
 // ---------- training ----------
+const REC_LABEL = 'Record my motion + sound';
 function startRec(kind, dur){
   if(S.rec || S.tr.locked) return;
-  if(S.models && !confirm('Record again? If it works, it replaces your current model and what it learned.')) return;
+  // second tap instead of a popup: iOS can pause the microphone while a popup is open
+  if(S.models && !S.confirmRec){
+    S.confirmRec = true; $('trainBtn').textContent = 'Tap again to replace your model';
+    S.confirmTimer = setTimeout(() => { S.confirmRec = false; $('trainBtn').textContent = REC_LABEL; }, 5000);
+    return;
+  }
+  clearTimeout(S.confirmTimer); S.confirmRec = false; $('trainBtn').textContent = REC_LABEL;
   stopProtect();
   S.rec = { kind, dur, begin: performance.now() + 3000, started:false };
   S.active = false; S.trainX = []; S.skipped = 0;
@@ -406,13 +414,14 @@ function finishRec(){
   S.held.forEach(onWindow); S.held = [];
   S.rec = null; S.active = false;
   if(S.trainX.length < 20){
-    $('trainMeta').textContent = 'Only ' + S.trainX.length + ' usable windows' + (S.skipped ? ' (' + S.skipped + ' skipped because it was lying still)' : '') + '. Keep the phone moving the whole time, check the microphone says On, and try again (60 s works best).';
+    const kept = S.models ? ' Your previous model is still in use.' : '';
+    $('trainMeta').textContent = 'Only ' + S.trainX.length + ' usable windows' + (S.skipped ? ' (' + S.skipped + ' skipped because it was lying still)' : '') + '. Keep the phone moving the whole time, check the microphone says On, and try again (60 s works best).' + kept;
     logEvt('Training failed: ' + S.trainX.length + ' windows');
   } else {
     const combined = trainModel(S.trainX.map(w => w.m.concat(w.s)));
     S.models = { combined };
     S.learned = []; saveLearned();
-    resetTrust();
+    resetTrust(); // a new model starts at 100
     saveModel();
     $('trainMeta').textContent = 'Trained on ' + combined.n + ' windows of motion + sound' + (S.skipped ? ' (' + S.skipped + ' skipped while lying still)' : '') + '.';
     logEvt('Trained on ' + combined.n + ' windows, limit ' + combined.thr.toFixed(3));
@@ -426,7 +435,7 @@ function finishRec(){
 // ---------- protect ----------
 function startProtect(){
   if(!S.models || !SND.on || S.protecting) return;
-  S.protecting = true; S.protAt = performance.now(); resetRest(); // keeps the current trust, so stopping and restarting cannot clear it
+  S.protecting = true; S.protAt = S.lastScored = performance.now(); resetRest(); // keeps the current trust, so stopping and restarting cannot clear it
   for(const key in S.buf) S.buf[key].length = 0;
   S.lastEmit = performance.now(); S.active = true;
   logEvt('Checking on'); refreshUI(); renderTrust();
@@ -440,6 +449,15 @@ function stopProtect(){
   logEvt('Checking off'); refreshUI(); renderTrust();
 }
 function unlock(){ resetTrust(); logEvt('Owner unlocked'); refreshUI(); renderTrust(); }
+
+// why checking is not getting usable readings right now ('' = it is)
+function stallReason(){
+  if(!S.protecting || S.still.rest || performance.now() - S.lastScored < 5000) return '';
+  if(sndPaused()) return 'The microphone is paused. Tap the page; if it stays paused, tap Enable in step 1.';
+  if(!S.rateT.length || performance.now() - S.rateT[S.rateT.length-1] > 1500) return 'No motion readings. Reload the page and tap Enable in step 1.';
+  return 'Not getting steady motion and sound readings. Tap Enable in step 1.';
+}
+setInterval(() => { const r = stallReason(); if(r !== S.stall){ if(r) logEvt('Stalled: ' + r); S.stall = r; renderTrust(); } }, 1000);
 
 // ---------- render ----------
 function renderTrust(){
@@ -455,6 +473,9 @@ function renderTrust(){
   if(st.locked){
     v.classList.add('no'); pp.textContent = 'Locked'; pp.className = 'pill warn';
     v.innerHTML = '<span class="big">' + trust + '</span><b>Locked</b><span>Trust fell below ' + TRUST_LOCK + '. This does not look like the owner.</span>';
+  } else if(stallReason()){
+    pp.textContent = 'Stalled'; pp.className = 'pill warn';
+    v.innerHTML = '<span class="big">' + trust + '</span><b>Not checking</b><span>' + stallReason() + '</span>';
   } else if(S.still.rest){
     pp.textContent = 'Paused'; pp.className = 'pill';
     v.innerHTML = '<span class="big">' + trust + '</span><b>Paused</b><span>Lying still. Trust stays where it is until it moves.</span>';
@@ -477,7 +498,7 @@ function blockedReason(what){
   return '';
 }
 function refreshUI(){
-  const busy = !!S.rec, ready = S.live && SND.on && !busy;
+  const busy = !!S.rec, ready = S.live && SND.on && !busy && !sndPaused();
   $('trainHint').textContent = blockedReason('train');
   $('protHint').textContent = S.protecting ? '' : blockedReason('protect');
   $('trainBtn').disabled = !ready || S.tr.locked;
@@ -519,6 +540,7 @@ async function enableSensors(){
     }
     if(!S.listening){ window.addEventListener('devicemotion', onMotion); S.listening = true; }
     if(!S.live){ pill.textContent = 'Waiting'; meta.textContent = 'Waiting for the first reading...'; }
+    if(SND.on && (sndPaused() || stallReason())){ stopMic(); ctx = null; } // stuck microphone: start a fresh one
     if(!SND.on) await startMic(ctx);
     requestWake();
     setTimeout(() => { if(!S.live){ meta.textContent = 'No motion data yet. This only works on a phone or tablet, not a desktop browser.'; pill.textContent = 'No data'; pill.className = 'pill warn'; } }, 2500);
@@ -579,7 +601,7 @@ function renderMic(){
 }
 function stopMic(){
   if(!SND.on) return;
-  if(S.rec){ S.rec = null; S.active = false; S.trainX = []; $('trainMeta').textContent = 'Stopped: the microphone turned off. Tap Enable and try again.'; }
+  if(S.rec){ S.rec = null; S.held = []; S.active = false; S.trainX = []; $('trainMeta').textContent = 'Stopped: the microphone turned off. Tap Enable and try again.'; }
   stopProtect();
   clearInterval(SND.timer);
   try{ SND.stream.getTracks().forEach(tr => tr.stop()); }catch(e){}
@@ -678,6 +700,7 @@ function summaryText(){
     lines.push('Training windows: ' + mod.combined.n);
     lines.push('Decision limit (95th percentile of blocked-CV distances x 1.5): ' + mod.combined.thr.toFixed(3));
   }
+  lines.push('', 'Now: trust ' + Math.round(S.tr.trust) + ', checking ' + S.protecting + ', lying still ' + S.still.rest + ', mic ' + (SND.on ? (sndPaused() ? 'paused' : 'on') : 'off') + (SND.ctx ? ' (' + SND.ctx.state + (SND.muted ? ', muted' : '') + ')' : '') + ', motion ' + S.rateT.length + '/s, last distance ' + S.tr.ratio.toFixed(2) + 'x the limit');
   lines.push('', 'Saved windows on device: ' + S.windows.length);
   lines.push('', 'Event log:'); S.log.forEach(l => lines.push(l));
   return lines.join('\n');
