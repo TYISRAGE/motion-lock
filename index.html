@@ -105,7 +105,7 @@ textarea{width:100%;min-height:120px;font:12px var(--mono);border-radius:10px;bo
       <label class="field">Person<input id="person" type="text" autocomplete="off" autocapitalize="words" placeholder="e.g. Alex"></label>
       <label class="field">Session<input id="session" type="text" autocomplete="off" placeholder="e.g. day1-walk"></label>
     </div>
-    <p class="meta">Hold the phone and move the way you normally do, for example walking with it in your hand. Keep to the same activity the whole time.</p>
+    <p class="meta">Hold the phone and move the way you normally do, for example walking with it in your hand. Keep to the same activity the whole time. Checking starts by itself when the recording ends.</p>
     <div class="chips" role="radiogroup" aria-label="Recording length">
       <label><input type="radio" name="dur" value="30">30 s</label>
       <label><input type="radio" name="dur" value="60" checked>60 s</label>
@@ -124,39 +124,17 @@ textarea{width:100%;min-height:120px;font:12px var(--mono);border-radius:10px;bo
       <div class="meter" aria-hidden="true"><i id="meterFill"></i><u id="lockLine"></u></div>
       <div class="meterlbl"><span>0</span><span id="lockLbl">locks below 30</span><span>100</span></div>
     </div>
-    <p class="meta">Checks every half second. Trust goes up while your motion and sound match and down when they don't. It is built to be sure rather than fast: one odd step barely moves it, and it takes about 10 to 20 seconds of someone else to lock.</p>
+    <p class="meta">Checks every half second. Trust goes up while your motion and sound match and down when they don't. It is built to be sure rather than fast: one odd step barely moves it, and it takes about 10 to 20 seconds of someone else to lock. If the device is lying still, like on a table, checking pauses and trust stays where it is.</p>
     <div class="row">
       <button id="protBtn" class="primary" type="button" disabled>Start protecting</button>
       <button id="unlockBtn" type="button" class="hidden">Unlock (I'm the owner)</button>
     </div>
     <p class="hint" id="protHint" aria-live="polite"></p>
-    <div>
-      <label for="sens" class="meta">Strictness: <b id="sensVal">normal</b></label>
-      <input id="sens" type="range" min="0.6" max="1.6" step="0.1" value="1.0" style="width:100%" aria-describedby="sensVal">
-      <div class="meterlbl"><span>stricter</span><span>more forgiving</span></div>
-    </div>
     <div class="sub-card">
       <div class="mic-head"><b>Keeps learning you</b><span id="learnPill" class="pill">0 learned</span></div>
       <p class="meta">While trust is high and a window clearly matches, it is added to your model so it keeps up with how you move on different days. Nothing is learned while trust is dropping.</p>
       <button id="forgetBtn" type="button" disabled>Forget what it learned</button>
     </div>
-  </section>
-
-  <section class="card" aria-labelledby="h4s">
-    <div class="step"><span class="n">4</span><h2 id="h4s">Measure accuracy</h2></div>
-    <p class="meta">While protecting, tell the app who really has the phone. Tap "Someone else" and hand it over right away; let them use it for at least 30 seconds. Tap "Me" when you get it back.</p>
-    <div class="chips" id="whoChips" role="radiogroup" aria-label="Who has the phone right now">
-      <label><input type="radio" name="who" value="" checked disabled>Not testing</label>
-      <label><input type="radio" name="who" value="owner" disabled>Me</label>
-      <label><input type="radio" name="who" value="other" disabled>Someone else</label>
-    </div>
-    <p class="hint" id="evalHint" aria-live="polite"></p>
-    <p class="meta" id="evalMeta">Start protecting to begin.</p>
-    <table>
-      <thead><tr><th></th><th class="num">Result</th></tr></thead>
-      <tbody id="evalBody"></tbody>
-    </table>
-    <button id="resetEval" type="button">Reset results</button>
   </section>
 
   <section class="card" aria-labelledby="h5s">
@@ -284,7 +262,6 @@ function soundFeatures(frames, t0, t1){
 // Each 2 s window (every 0.5 s) moves trust: a match adds 2, a mismatch costs 2 to 6 depending on how far off it is.
 // Trust starts at 100 and the phone locks below TRUST_LOCK. Favors accuracy over speed.
 const TRUST_LOCK = 30, TRUST_GAIN = 2, LEARN_MIN_TRUST = 80, LEARN_MAX_RATIO = 0.7, LEARN_EVERY = 4, LEARN_CAP = 300;
-const TRACKERS = [ { id:'main', label:'Motion + sound', learn:true } ];
 // Sound can add at most SOUND_CAP x the limit to the distance, so it can tip a borderline window but never fail one alone.
 const SOUND_CAP = 0.5;
 function knnScoreCapped(z, ref, k, limit){
@@ -304,27 +281,41 @@ function trustStep(trust, ratio){
   return Math.max(0, Math.min(100, trust + d));
 }
 
+// ---------- rest detection ----------
+// Lying still (on a table): both of the last two 0.5 s chunks are quieter than a hand can hold it.
+// It leaves rest on a clear movement, or after 2 s with no quiet chunk. Windows that overlap the rest are not scored.
+const REST_ACC = 0.08, REST_GYRO = 1.0, MOVE_ACC = 0.5, MOVE_GYRO = 8, HOLD_WINDOWS = 3;
+function chunkMotion(w, t0, t1){
+  const idx = []; for(let i=0;i<w.t.length;i++) if(w.t[i] > t0 && w.t[i] <= t1) idx.push(i);
+  if(idx.length < 5) return null;
+  const sd = key => std(idx.map(i => w[key][i]));
+  return { acc: mag(sd('ax'),sd('ay'),sd('az')), gyro: mag(sd('gx'),sd('gy'),sd('gz')) };
+}
+// st = {rest, endAt}; updates it from one 2 s window ending at t and returns true if the window should not be used
+function restStep(st, w, t){
+  const c = []; for(let i=0;i<4;i++) c.push(chunkMotion(w, t-(i+1)*STEP_MS, t-i*STEP_MS)); // c[0] = newest
+  const quiet = q => !!q && q.acc < REST_ACC && q.gyro < REST_GYRO;
+  if(!st.rest){ if(quiet(c[0]) && quiet(c[1])) st.rest = true; }
+  else if((c[0] && (c[0].acc > MOVE_ACC || c[0].gyro > MOVE_GYRO)) || c.every(q => q && !quiet(q))){ st.rest = false; st.endAt = t; }
+  return st.rest || t - st.endAt < WIN_MS;
+}
+
 // ---------- app ----------
 const $ = id => document.getElementById(id);
 const S = {
   listening:false, live:false, active:false, protecting:false,
   buf:{t:[],ax:[],ay:[],az:[],gx:[],gy:[],gz:[]}, lastEmit:0, rateT:[],
-  trace:[], sens:1, models:null, trainX:[], rec:null, log:[], wake:null, windows:[],
-  learned:[], learnTick:0, tr:{}, who:'', ev:null, lastWinT:0, unsaved:0
+  trace:[], models:null, trainX:[], rec:null, log:[], wake:null, windows:[],
+  learned:[], learnTick:0, tr:null, still:{ rest:false, endAt:-1e9 }, held:[], autoDone:false, protAt:0, skipped:0
 };
 const SND = { on:false, ctx:null, stream:null, an:null, td:null, fd:null, frames:[], timer:null, level:0, last:0, muted:false };
 function logEvt(m){ S.log.push(new Date().toLocaleTimeString() + '  ' + m); }
 function durSel(){ return Number(document.querySelector('input[name=dur]:checked').value); }
 function personVal(){ return ($('person').value.trim() || 'unnamed'); }
 function sessionVal(){ return ($('session').value.trim() || new Date().toISOString().slice(0,10)); }
-function pct(a, n){ return n ? Math.round(100*a/n) + '%' : '-'; }
-function emptyEval(){
-  const per = {};
-  TRACKERS.forEach(t => per[t.id] = { on:0, oa:0, xn:0, xa:0, falseLocks:0, caught:0, missed:0, times:[] });
-  return { per, ownerMs:0, otherMs:0, handovers:0, otherStart:0, labelAt:0 };
-}
-function resetTrackers(keepSeg){ TRACKERS.forEach(t => S.tr[t.id] = { trust:100, locked:false, ratio:0, caughtSeg: !!(keepSeg && S.tr[t.id] && S.tr[t.id].caughtSeg) }); }
-S.ev = emptyEval(); resetTrackers();
+function resetTrust(){ S.tr = { trust:100, locked:false, ratio:0 }; S.held = []; }
+function resetRest(){ S.still = { rest:false, endAt:-1e9 }; S.held = []; }
+resetTrust();
 
 function onMotion(e){
   const a = e.accelerationIncludingGravity, r = e.rotationRate;
@@ -338,16 +329,23 @@ function onMotion(e){
   S.rateT.push(t); while(S.rateT.length && t - S.rateT[0] > 1000) S.rateT.shift();
   S.trace.push([t, mag(a.x,a.y,a.z)]); while(S.trace.length && t - S.trace[0][0] > 4000) S.trace.shift();
   if(SND.on) sampleSound(); // also sampled here because page timers can be throttled
-  if(!S.live){ S.live = true; refreshUI(); }
+  if(!S.live){ S.live = true; refreshUI(); autoProtect(); }
   if(S.active && t - S.lastEmit >= STEP_MS && b.t.length > 20 && t - b.t[0] >= WIN_MS*0.95){
     S.lastEmit = t;
     let i0 = 0; while(i0 < b.t.length && b.t[i0] < t - WIN_MS) i0++;
     const w = {}; for(const key in b) w[key] = b[key].slice(i0);
+    const was = S.still.rest, skip = restStep(S.still, w, t);
+    if(S.still.rest !== was) logEvt(was ? 'Moving again' : 'Lying still: paused');
+    if(skip){ // also drop windows still being held: they saw it being put down
+      if(S.rec) S.skipped += 1 + S.held.length;
+      S.held = []; if(S.protecting) renderTrust(); return;
+    }
     const m = extractFeatures(w);
     if(!m || !SND.on) return;
     const s = soundFeatures(SND.frames, w.t[0], t);
     if(!s) return; // skip windows without enough sound frames
-    onWindow({ m, s }, t);
+    S.held.push({ m, s }); // wait 1.5 s before using a window, in case the device turns out to be at rest
+    if(S.held.length > HOLD_WINDOWS) onWindow(S.held.shift());
   }
 }
 
@@ -356,61 +354,35 @@ function recordWindow(phase, win){
   S.windows.push({ time:new Date().toISOString(), person:personVal(), session:sessionVal(), phase, m:win.m.map(r5), s:win.s.map(r5) });
 }
 
-function onWindow(win, t){
+function onWindow(win){
   if(S.rec && S.rec.kind === 'train'){
     S.trainX.push(win); recordWindow('train', win);
     $('trainMeta').textContent = 'Recording... ' + S.trainX.length + ' windows collected.';
     return;
   }
   if(!S.protecting || !S.models) return;
-  const who = S.who, ev = S.ev;
-  const dt = S.lastWinT ? Math.min(1000, t - S.lastWinT) : STEP_MS; S.lastWinT = t;
-  if(who === 'owner') ev.ownerMs += dt; else if(who === 'other') ev.otherMs += dt;
-  if(who){ recordWindow('eval-' + who, win); S.unsaved++; }
-  let mainZ = null, mainRatio = 0;
-  TRACKERS.forEach(def => {
-    const mdl = S.models.combined;
-    const x = win.m.concat(win.s);
-    const z = zscore(x, mdl.norm);
-    const ref = def.learn && S.learned.length ? mdl.Z.concat(S.learned) : mdl.Z;
-    const limit = mdl.thr * S.sens;
-    const ratio = knnScoreCapped(z, ref, mdl.k, limit) / limit;
-    const st = S.tr[def.id], P = ev.per[def.id];
-    st.ratio = ratio;
-    st.trust = trustStep(st.trust, ratio);
-    const settled = t - ev.labelAt >= WIN_MS; // skip windows that still mix in the previous person
-    if(settled && who === 'owner'){ P.on++; if(ratio <= 1) P.oa++; }
-    if(settled && who === 'other'){ P.xn++; if(ratio > 1) P.xa++; }
-    if(!st.locked && st.trust < TRUST_LOCK){
-      st.locked = true;
-      if(who === 'owner'){
-        P.falseLocks++; logEvt(def.label + ': false lock while owner had the phone');
-        st.locked = false; st.trust = 100; // during testing the owner "unlocks" right away so testing can go on
-        if(def.id === 'main') flashNote('False lock counted. Unlocked automatically so testing can continue.');
-      } else if(who === 'other'){
-        if(!st.caughtSeg){ st.caughtSeg = true; P.caught++; P.times.push((t - ev.otherStart)/1000); logEvt(def.label + ': locked ' + ((t - ev.otherStart)/1000).toFixed(1) + ' s after hand-over'); }
-      } else if(def.id === 'main') logEvt('Locked (trust below ' + TRUST_LOCK + ')');
-    }
-    if(def.id === 'main'){ mainZ = z; mainRatio = knnScore(z, ref, mdl.k) / limit; } // learning uses the uncapped distance
-  });
-  // keep learning the owner: only confident matches while trust is high, and only every few windows
-  const main = S.tr.main;
-  if(!main.locked && main.trust >= LEARN_MIN_TRUST && mainRatio <= LEARN_MAX_RATIO && (++S.learnTick % LEARN_EVERY === 0)){
-    S.learned.push(mainZ); if(S.learned.length > LEARN_CAP) S.learned.shift();
+  const mdl = S.models.combined, st = S.tr, limit = mdl.thr;
+  const z = zscore(win.m.concat(win.s), mdl.norm);
+  const ref = S.learned.length ? mdl.Z.concat(S.learned) : mdl.Z;
+  st.ratio = knnScoreCapped(z, ref, mdl.k, limit) / limit;
+  st.trust = trustStep(st.trust, st.ratio);
+  if(!st.locked && st.trust < TRUST_LOCK){
+    st.locked = true;
+    logEvt('Locked (trust below ' + TRUST_LOCK + '), ' + ((performance.now() - S.protAt)/1000).toFixed(0) + ' s after checking started');
+  }
+  // keep learning the owner: only confident matches while trust is high, and only every few windows (uncapped distance)
+  if(!st.locked && st.trust >= LEARN_MIN_TRUST && knnScore(z, ref, mdl.k)/limit <= LEARN_MAX_RATIO && (++S.learnTick % LEARN_EVERY === 0)){
+    S.learned.push(z); if(S.learned.length > LEARN_CAP) S.learned.shift();
     if(S.learned.length % 10 === 0) saveLearned();
   }
-  if(S.unsaved >= 40){ saveWindows(); S.unsaved = 0; }
-  renderTrust(); renderEval();
+  renderTrust();
 }
-
-let noteTimer = null;
-function flashNote(msg){ S.note = msg; clearTimeout(noteTimer); noteTimer = setTimeout(() => { S.note = ''; renderTrust(); }, 4000); }
 
 // ---------- training ----------
 function startRec(kind, dur){
   stopProtect();
   S.rec = { kind, dur, begin: performance.now() + 3000, started:false };
-  S.active = false; S.trainX = [];
+  S.active = false; S.trainX = []; S.skipped = 0;
   refreshUI();
 }
 function tick(){
@@ -421,7 +393,7 @@ function tick(){
     if(left > 0){ meta.textContent = 'Get ready... starting in ' + left; bar.style.width = '0%'; return; }
     rec.started = true; rec.t0 = now;
     for(const key in S.buf) S.buf[key].length = 0;
-    S.lastEmit = now; S.active = true;
+    resetRest(); S.lastEmit = now; S.active = true;
     logEvt('Started training (' + rec.dur + ' s, person "' + personVal() + '", session "' + sessionVal() + '")');
   }
   const p = (now - rec.t0)/1000/rec.dur;
@@ -429,61 +401,48 @@ function tick(){
   if(p >= 1) finishRec();
 }
 function finishRec(){
+  S.held.forEach(onWindow); S.held = [];
   S.rec = null; S.active = false;
+  let trained = false;
   if(S.trainX.length < 20){
-    $('trainMeta').textContent = 'Only ' + S.trainX.length + ' usable windows. Keep the phone moving the whole time, check the microphone says On, and try again (60 s works best).';
+    $('trainMeta').textContent = 'Only ' + S.trainX.length + ' usable windows' + (S.skipped ? ' (' + S.skipped + ' skipped because it was lying still)' : '') + '. Keep the phone moving the whole time, check the microphone says On, and try again (60 s works best).';
     logEvt('Training failed: ' + S.trainX.length + ' windows');
   } else {
     const combined = trainModel(S.trainX.map(w => w.m.concat(w.s)));
     S.models = { combined };
     S.learned = []; saveLearned();
-    S.ev = emptyEval(); resetTrackers();
+    resetTrust(); trained = true;
     saveModel();
-    $('trainMeta').textContent = 'Trained on ' + combined.n + ' windows of motion + sound.';
+    $('trainMeta').textContent = 'Trained on ' + combined.n + ' windows of motion + sound' + (S.skipped ? ' (' + S.skipped + ' skipped while lying still)' : '') + '.';
     logEvt('Trained on ' + combined.n + ' windows, limit ' + combined.thr.toFixed(3));
   }
   $('trainBar').style.width = '100%';
   saveWindows();
-  refreshUI(); renderTrust(); renderEval();
+  refreshUI(); renderTrust();
+  if(trained) startProtect(); // checking runs continuously from here
 }
 
 // ---------- protect ----------
 function startProtect(){
-  if(!S.models || !SND.on) return;
-  S.protecting = true; resetTrackers(); S.lastWinT = 0;
+  if(!S.models || !SND.on || S.protecting) return;
+  S.protecting = true; S.autoDone = true; S.protAt = performance.now(); resetTrust(); resetRest();
   for(const key in S.buf) S.buf[key].length = 0;
   S.lastEmit = performance.now(); S.active = true;
-  logEvt('Protecting on'); refreshUI(); renderTrust(); renderEval();
+  logEvt('Protecting on'); refreshUI(); renderTrust();
 }
+// a saved model starts checking as soon as the sensors are on; after that Stop is respected
+function autoProtect(){ if(!S.autoDone && S.models && S.live && SND.on && !S.rec) startProtect(); }
 function stopProtect(){
   if(!S.protecting) return;
-  setWho('');
   S.protecting = false; if(!S.rec) S.active = false;
-  saveWindows(); saveLearned();
-  logEvt('Protecting off'); refreshUI(); renderTrust(); renderEval();
+  S.held = []; saveLearned();
+  logEvt('Protecting off'); refreshUI(); renderTrust();
 }
-function unlock(){
-  resetTrackers(true); logEvt('Owner unlocked');
-  renderTrust(); renderEval();
-}
-function setWho(v){
-  const prev = S.who, ev = S.ev;
-  if(prev === v) return;
-  if(prev === 'other'){ // hand-over ended: anything that never locked missed it; owner unlocks
-    TRACKERS.forEach(d => { if(!S.tr[d.id].caughtSeg) ev.per[d.id].missed++; });
-    resetTrackers();
-  }
-  if(v === 'other'){ ev.handovers++; ev.otherStart = performance.now(); TRACKERS.forEach(d => S.tr[d.id].caughtSeg = false); }
-  if(v === 'owner' && S.tr.main.locked) resetTrackers();
-  S.who = v; ev.labelAt = performance.now();
-  document.querySelector('input[name=who][value="' + v + '"]').checked = true;
-  logEvt(v === 'other' ? 'Testing: someone else has the phone' : v === 'owner' ? 'Testing: owner has the phone' : 'Testing paused');
-  saveWindows(); renderEval();
-}
+function unlock(){ resetTrust(); logEvt('Owner unlocked'); renderTrust(); }
 
 // ---------- render ----------
 function renderTrust(){
-  const v = $('verdict'), fill = $('meterFill'), st = S.tr.main;
+  const v = $('verdict'), fill = $('meterFill'), st = S.tr;
   v.className = 'verdict';
   $('lockLine').style.left = TRUST_LOCK + '%';
   $('unlockBtn').classList.toggle('hidden', !(S.protecting && st.locked));
@@ -495,31 +454,15 @@ function renderTrust(){
   if(st.locked){
     v.classList.add('no'); pp.textContent = 'Locked'; pp.className = 'pill warn';
     v.innerHTML = '<span class="big">' + trust + '</span><b>Locked</b><span>Trust fell below ' + TRUST_LOCK + '. This does not look like the owner.</span>';
+  } else if(S.still.rest){
+    pp.textContent = 'Paused'; pp.className = 'pill';
+    v.innerHTML = '<span class="big">' + trust + '</span><b>Paused</b><span>Lying still. Trust stays where it is until it moves.</span>';
   } else {
     v.classList.add(trust >= 60 ? 'ok' : 'no'); pp.textContent = 'Protecting'; pp.className = 'pill on';
-    const msg = S.note || (st.ratio <= 1 ? 'Last window matched you.' : 'Last window did not match.');
+    const msg = st.ratio <= 1 ? 'Last window matched you.' : 'Last window did not match.';
     v.innerHTML = '<span class="big">' + trust + '</span><b>' + (trust >= 60 ? 'Unlocked' : 'Unsure') + '</b><span>' + msg + '</span>';
   }
   $('learnPill').textContent = S.learned.length + ' learned';
-}
-function renderEval(){
-  const ev = S.ev, per = ev.per;
-  const ownerMin = ev.ownerMs/60000;
-  const cell = f => TRACKERS.map(d => '<td class="num">' + f(per[d.id], d) + '</td>').join('');
-  const rows = [
-    ['Trust now', (p, d) => S.protecting ? Math.round(S.tr[d.id].trust) + (S.tr[d.id].locked ? ' 🔒' : '') : '-'],
-    ['My windows accepted', p => pct(p.oa, p.on)],
-    ['Other windows rejected', p => pct(p.xa, p.xn)],
-    ['False locks on me', p => ev.ownerMs ? p.falseLocks + (ownerMin >= 1 ? ' (' + (p.falseLocks/(ownerMin/60)).toFixed(1) + '/h)' : '') : '-'],
-    ['Hand-overs caught', p => ev.handovers ? p.caught + '/' + (p.caught + p.missed) : '-'],
-    ['Avg time to lock', p => p.times.length ? mean(p.times).toFixed(1) + ' s' : '-']
-  ];
-  $('evalBody').innerHTML = rows.map(r => '<tr><td>' + r[0] + '</td>' + cell(r[1]) + '</tr>').join('');
-  const meta = $('evalMeta');
-  if(!S.protecting) meta.textContent = ev.handovers || ev.ownerMs ? 'Paused. ' + ownerMin.toFixed(1) + ' min with you, ' + ev.handovers + ' hand-overs so far.' : 'Start protecting to begin.';
-  else if(S.who === 'other') meta.textContent = 'Someone else has it: ' + Math.round((performance.now() - ev.otherStart)/1000) + ' s. Keep going for at least 30 s, then tap "Me".';
-  else if(S.who === 'owner') meta.textContent = 'You have it. ' + ownerMin.toFixed(1) + ' min of owner time recorded. Longer is better for the false-lock number.';
-  else meta.textContent = 'Protecting. Pick "Me" or "Someone else" to start measuring.';
 }
 // plain-language reason a button is greyed out ('' = it works)
 function blockedReason(what){
@@ -530,18 +473,15 @@ function blockedReason(what){
   if(S.rec) return 'Wait for the recording to finish.';
   if(what === 'train') return S.protecting ? 'Stop protecting first to record again.' : '';
   if(!S.models) return 'Teach it you in step 2 first.';
-  if(what === 'who' && !S.protecting) return 'These work only while protecting. Tap "Start protecting" in step 3 first.';
   return '';
 }
 function refreshUI(){
   const busy = !!S.rec, ready = S.live && SND.on && !busy;
   $('trainHint').textContent = blockedReason('train');
   $('protHint').textContent = S.protecting ? '' : blockedReason('protect');
-  $('evalHint').textContent = S.protecting ? '' : (S.evalTapped ? blockedReason('who') : '');
   $('trainBtn').disabled = !ready || S.protecting;
   $('protBtn').disabled = !(ready && S.models);
   $('protBtn').textContent = S.protecting ? 'Stop protecting' : 'Start protecting';
-  document.querySelectorAll('input[name=who]').forEach(i => i.disabled = !S.protecting);
   $('person').disabled = busy; $('session').disabled = busy;
   $('csvBtn').disabled = !S.windows.length;
   $('clearBtn').disabled = !S.windows.length || busy;
@@ -560,7 +500,7 @@ function refreshUI(){
 }
 function renderData(){
   const n = S.windows.length;
-  if(!n){ $('dataMeta').textContent = 'No saved windows yet. Training and test windows are saved on this device with their person and session labels.'; return; }
+  if(!n){ $('dataMeta').textContent = 'No saved windows yet. Recorded windows are saved on this device with their person and session labels.'; return; }
   const people = new Set(S.windows.map(w => w.person)), sessions = new Set(S.windows.map(w => w.person + '|' + w.session));
   $('dataMeta').textContent = n + ' saved windows from ' + people.size + (people.size === 1 ? ' person' : ' people') + ', ' + sessions.size + (sessions.size === 1 ? ' session' : ' sessions') + '. The CSV has all of them.';
 }
@@ -596,7 +536,7 @@ document.addEventListener('visibilitychange', () => {
   if(document.visibilityState !== 'visible') return;
   if(S.listening) requestWake();
   if(SND.ctx && SND.ctx.state !== 'running') SND.ctx.resume().catch(() => {});
-  for(const key in S.buf) S.buf[key].length = 0; SND.frames.length = 0; S.lastWinT = 0; // start fresh, don't score across the gap
+  for(const key in S.buf) S.buf[key].length = 0; SND.frames.length = 0; S.held = []; // start fresh, don't score across the gap
   renderMic();
 });
 // iOS may only allow resuming audio from a tap
@@ -623,6 +563,7 @@ async function startMic(ctx){
     ctx.onstatechange = () => { if(ctx.state !== 'running' && document.visibilityState === 'visible') ctx.resume().catch(() => {}); renderMic(); };
     renderMic();
     logEvt('Microphone on');
+    autoProtect();
   } catch(err){
     const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
     meta.textContent = denied ? 'Microphone access was denied, and the app needs it. In Settings > Apps > Safari > Microphone choose Ask or Allow, then reload this page and tap Enable again.' : 'Could not start microphone: ' + (err && err.message ? err.message : err);
@@ -692,7 +633,6 @@ function drawTrace(){
     g.stroke();
     $('sensorMeta').textContent = S.rateT.length + ' readings per second. Trace shows acceleration strength over the last 4 seconds.';
   }
-  if(S.protecting && S.who === 'other' && performance.now() - (S.lastEvalDraw || 0) > 500){ S.lastEvalDraw = performance.now(); renderEval(); }
   requestAnimationFrame(drawTrace);
 }
 
@@ -726,27 +666,19 @@ function saveLabels(){
   try{ localStorage.setItem('motionlock-person', $('person').value); localStorage.setItem('motionlock-session', $('session').value); }catch(e){}
 }
 function summaryText(){
-  const mod = S.models, ev = S.ev;
+  const mod = S.models;
   const lines = ['Motion Lock session summary', new Date().toString(), '',
     'Person: ' + personVal() + ', session: ' + sessionVal(),
     'Window: ' + WIN_MS/1000 + ' s, step ' + STEP_MS/1000 + ' s, model: one-class k-nearest-neighbor (k=3)',
     'Features: ' + FEATURE_NAMES.length + ' motion + ' + SOUND_NAMES.length + ' sound',
     'Sound cap: sound adds at most ' + SOUND_CAP + 'x the limit to the distance',
     'Trust score: starts at 100, +' + TRUST_GAIN + ' per matching window, -2 to -6 per mismatch, locks below ' + TRUST_LOCK,
+    'Rest pause: while the device lies still nothing is scored or learned and trust is frozen',
     'Learning: adds a window when trust >= ' + LEARN_MIN_TRUST + ' and distance <= ' + LEARN_MAX_RATIO + 'x the limit, every ' + LEARN_EVERY + 'th window, up to ' + LEARN_CAP + '. Learned now: ' + S.learned.length];
   if(mod){
     lines.push('Training windows: ' + mod.combined.n);
-    lines.push('Decision limit (95th percentile of blocked-CV distances x 1.5): ' + mod.combined.thr.toFixed(3) + '; strictness ' + S.sens.toFixed(2));
+    lines.push('Decision limit (95th percentile of blocked-CV distances x 1.5): ' + mod.combined.thr.toFixed(3));
   }
-  lines.push('', 'Testing: ' + (ev.ownerMs/60000).toFixed(1) + ' min with owner, ' + (ev.otherMs/60000).toFixed(1) + ' min with someone else, ' + ev.handovers + ' hand-overs');
-  TRACKERS.forEach(d => {
-    const p = ev.per[d.id];
-    lines.push('Results:',
-      '  Owner windows accepted: ' + p.oa + '/' + p.on + (p.on ? ' (' + pct(p.oa, p.on) + ')' : ''),
-      '  Other windows rejected: ' + p.xa + '/' + p.xn + (p.xn ? ' (' + pct(p.xa, p.xn) + ')' : ''),
-      '  False locks on owner: ' + p.falseLocks + (ev.ownerMs >= 60000 ? ' (' + (p.falseLocks/(ev.ownerMs/3.6e6)).toFixed(1) + ' per hour)' : ''),
-      '  Hand-overs caught: ' + p.caught + '/' + (p.caught + p.missed) + (p.times.length ? ', average ' + mean(p.times).toFixed(1) + ' s to lock' : ''));
-  });
   lines.push('', 'Saved windows on device: ' + S.windows.length);
   lines.push('', 'Event log:'); S.log.forEach(l => lines.push(l));
   return lines.join('\n');
@@ -781,17 +713,13 @@ $('trainBtn').addEventListener('click', () => startRec('train', durSel()));
 $('protBtn').addEventListener('click', () => S.protecting ? stopProtect() : startProtect());
 $('unlockBtn').addEventListener('click', unlock);
 $('forgetBtn').addEventListener('click', () => { if(!confirm('Forget the ' + S.learned.length + ' windows it learned? Your original training is kept.')) return; S.learned = []; saveLearned(); logEvt('Learning cleared'); refreshUI(); renderTrust(); });
-document.querySelectorAll('input[name=who]').forEach(i => i.addEventListener('change', e => { if(e.target.checked) setWho(e.target.value); }));
-$('whoChips').addEventListener('click', () => { if(!S.protecting){ S.evalTapped = true; refreshUI(); } });
-$('resetEval').addEventListener('click', () => { if(S.who) setWho(''); S.ev = emptyEval(); renderEval(); $('evalMeta').textContent = 'Results cleared.'; });
-$('sens').addEventListener('input', e => { S.sens = Number(e.target.value); $('sensVal').textContent = S.sens === 1 ? 'normal' : (S.sens < 1 ? 'stricter (' : 'more forgiving (') + S.sens.toFixed(1) + 'x)'; });
 $('person').addEventListener('input', saveLabels);
 $('session').addEventListener('input', saveLabels);
 $('copyBtn').addEventListener('click', copySummary);
 $('csvBtn').addEventListener('click', downloadCsv);
 $('clearBtn').addEventListener('click', clearData);
 window.addEventListener('pagehide', () => { saveWindows(); saveLearned(); });
-loadLabels(); loadModel(); loadLearned(); loadWindows(); renderTrust(); renderEval(); refreshUI();
+loadLabels(); loadModel(); loadLearned(); loadWindows(); renderTrust(); refreshUI();
 setInterval(tick, 100);
 requestAnimationFrame(drawTrace);
 </script>
