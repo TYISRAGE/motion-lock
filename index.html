@@ -105,7 +105,7 @@ textarea{width:100%;min-height:120px;font:12px var(--mono);border-radius:10px;bo
       <label class="field">Person<input id="person" type="text" autocomplete="off" autocapitalize="words" placeholder="e.g. Alex"></label>
       <label class="field">Session<input id="session" type="text" autocomplete="off" placeholder="e.g. day1-walk"></label>
     </div>
-    <p class="meta">Hold the phone and move the way you normally do, for example walking with it in your hand. Keep to the same activity the whole time. Checking starts by itself when the recording ends.</p>
+    <p class="meta">Hold the device and walk the way you normally do. Only walking is recorded, so keep walking the whole time. Checking starts by itself when the recording ends.</p>
     <div class="chips" role="radiogroup" aria-label="Recording length">
       <label><input type="radio" name="dur" value="30">30 s</label>
       <label><input type="radio" name="dur" value="60" checked>60 s</label>
@@ -124,7 +124,7 @@ textarea{width:100%;min-height:120px;font:12px var(--mono);border-radius:10px;bo
       <div class="meter" aria-hidden="true"><i id="meterFill"></i><u id="lockLine"></u></div>
       <div class="meterlbl"><span>0</span><span id="lockLbl">locks below 30</span><span>100</span></div>
     </div>
-    <p class="meta">Checks every half second. Trust goes up while your motion and sound match and down when they don't. It is built to be sure rather than fast: one odd step barely moves it, and it takes about 10 to 20 seconds of someone else to lock. If the device is lying still, like on a table, checking pauses and trust stays where it is.</p>
+    <p class="meta">Checks every half second. Trust goes up while your motion and sound match and down when they don't. It is built to be sure rather than fast: one odd step barely moves it, and it takes about 10 to 20 seconds of someone else to lock. Only walking is checked. When you stand still or set it down, trust stays where it is.</p>
     <div class="row">
       <button id="unlockBtn" type="button" class="hidden">Unlock (I'm the owner)</button>
     </div>
@@ -299,13 +299,22 @@ function restStep(st, w, t){
   return st.rest || t - st.endAt < WIN_MS;
 }
 
+// ---------- walking gate ----------
+// Only walking is recorded and scored. Both 1 s halves of the window must shake at least WALK_MIN (std of acceleration
+// strength, m/s2). Strength ignores how the device is tilted, so turning or tapping it while standing barely counts.
+const WALK_MIN = 0.3;
+function walkLevel(w, t){
+  const half = (a, b) => { const v = []; for(let i=0;i<w.t.length;i++) if(w.t[i] > a && w.t[i] <= b) v.push(mag(w.ax[i],w.ay[i],w.az[i])); return v.length < 8 ? 0 : std(v); };
+  return Math.min(half(t-2000, t-1000), half(t-1000, t));
+}
+
 // ---------- app ----------
 const $ = id => document.getElementById(id);
 const S = {
   listening:false, live:false, active:false, protecting:false,
   buf:{t:[],ax:[],ay:[],az:[],gx:[],gy:[],gz:[]}, lastEmit:0, rateT:[],
   trace:[], models:null, trainX:[], rec:null, log:[], wake:null, windows:[],
-  learned:[], learnTick:0, tr:null, still:{ rest:false, endAt:-1e9 }, held:[], confirmRec:false, lastScored:0, protAt:0, skipped:0
+  learned:[], learnTick:0, tr:null, still:{ rest:false, endAt:-1e9 }, held:[], confirmRec:false, lastScored:0, walk:0, protAt:0, skipped:0
 };
 const SND = { on:false, ctx:null, stream:null, an:null, td:null, fd:null, frames:[], timer:null, level:0, last:0, muted:false };
 function logEvt(m){ S.log.push(new Date().toLocaleTimeString() + '  ' + m); }
@@ -338,6 +347,11 @@ function onMotion(e){
     if(skip){ // also drop windows still being held: they saw it being put down
       if(S.rec) S.skipped += 1 + S.held.length;
       S.held = []; if(S.protecting) renderTrust(); return;
+    }
+    S.walk = walkLevel(w, t);
+    if(S.walk < WALK_MIN){
+      if(S.rec) S.skipped++; else { S.lastScored = performance.now(); renderTrust(); }
+      return;
     }
     const m = extractFeatures(w);
     if(!m || !SND.on) return;
@@ -415,7 +429,7 @@ function finishRec(){
   S.rec = null; S.active = false;
   if(S.trainX.length < 20){
     const kept = S.models ? ' Your previous model is still in use.' : '';
-    $('trainMeta').textContent = 'Only ' + S.trainX.length + ' usable windows' + (S.skipped ? ' (' + S.skipped + ' skipped because it was lying still)' : '') + '. Keep the phone moving the whole time, check the microphone says On, and try again (60 s works best).' + kept;
+    $('trainMeta').textContent = 'Only ' + S.trainX.length + ' usable windows' + (S.skipped ? ' (' + S.skipped + ' skipped because you were not walking)' : '') + '. Keep walking the whole time, check the microphone says On, and try again (60 s works best).' + kept;
     logEvt('Training failed: ' + S.trainX.length + ' windows');
   } else {
     const combined = trainModel(S.trainX.map(w => w.m.concat(w.s)));
@@ -423,7 +437,7 @@ function finishRec(){
     S.learned = []; saveLearned();
     resetTrust(); // a new model starts at 100
     saveModel();
-    $('trainMeta').textContent = 'Trained on ' + combined.n + ' windows of motion + sound' + (S.skipped ? ' (' + S.skipped + ' skipped while lying still)' : '') + '.';
+    $('trainMeta').textContent = 'Trained on ' + combined.n + ' windows of motion + sound' + (S.skipped ? ' (' + S.skipped + ' skipped while not walking)' : '') + '.';
     logEvt('Trained on ' + combined.n + ' windows, limit ' + combined.thr.toFixed(3));
   }
   $('trainBar').style.width = '100%';
@@ -479,6 +493,9 @@ function renderTrust(){
   } else if(S.still.rest){
     pp.textContent = 'Paused'; pp.className = 'pill';
     v.innerHTML = '<span class="big">' + trust + '</span><b>Paused</b><span>Lying still. Trust stays where it is until it moves.</span>';
+  } else if(S.walk < WALK_MIN){
+    pp.textContent = 'Paused'; pp.className = 'pill';
+    v.innerHTML = '<span class="big">' + trust + '</span><b>Waiting for walking</b><span>Trust stays where it is. Movement ' + S.walk.toFixed(2) + ', needs ' + WALK_MIN.toFixed(2) + '.</span>';
   } else {
     v.classList.add(trust >= 60 ? 'ok' : 'no'); pp.textContent = 'Protecting'; pp.className = 'pill on';
     const msg = st.ratio <= 1 ? 'Last window matched you.' : 'Last window did not match.';
@@ -694,13 +711,13 @@ function summaryText(){
     'Features: ' + FEATURE_NAMES.length + ' motion + ' + SOUND_NAMES.length + ' sound',
     'Sound cap: sound adds at most ' + SOUND_CAP + 'x the limit to the distance',
     'Trust score: starts at 100, +' + TRUST_GAIN + ' per matching window, -2 to -6 per mismatch, locks below ' + TRUST_LOCK,
-    'Rest pause: while the device lies still nothing is scored or learned and trust is frozen',
+    'Walking gate: only walking is recorded, scored or learned (movement at least ' + WALK_MIN + '); trust is frozen otherwise',
     'Learning: adds a window when trust >= ' + LEARN_MIN_TRUST + ' and distance <= ' + LEARN_MAX_RATIO + 'x the limit, every ' + LEARN_EVERY + 'th window, up to ' + LEARN_CAP + '. Learned now: ' + S.learned.length];
   if(mod){
     lines.push('Training windows: ' + mod.combined.n);
     lines.push('Decision limit (95th percentile of blocked-CV distances x 1.5): ' + mod.combined.thr.toFixed(3));
   }
-  lines.push('', 'Now: trust ' + Math.round(S.tr.trust) + ', checking ' + S.protecting + ', lying still ' + S.still.rest + ', mic ' + (SND.on ? (sndPaused() ? 'paused' : 'on') : 'off') + (SND.ctx ? ' (' + SND.ctx.state + (SND.muted ? ', muted' : '') + ')' : '') + ', motion ' + S.rateT.length + '/s, last distance ' + S.tr.ratio.toFixed(2) + 'x the limit');
+  lines.push('', 'Now: trust ' + Math.round(S.tr.trust) + ', checking ' + S.protecting + ', lying still ' + S.still.rest + ', movement ' + S.walk.toFixed(2) + ', mic ' + (SND.on ? (sndPaused() ? 'paused' : 'on') : 'off') + (SND.ctx ? ' (' + SND.ctx.state + (SND.muted ? ', muted' : '') + ')' : '') + ', motion ' + S.rateT.length + '/s, last distance ' + S.tr.ratio.toFixed(2) + 'x the limit');
   lines.push('', 'Saved windows on device: ' + S.windows.length);
   lines.push('', 'Event log:'); S.log.forEach(l => lines.push(l));
   return lines.join('\n');
