@@ -285,6 +285,20 @@ function soundFeatures(frames, t0, t1){
 // Trust starts at 100 and the phone locks below TRUST_LOCK. Favors accuracy over speed.
 const TRUST_LOCK = 30, TRUST_GAIN = 2, LEARN_MIN_TRUST = 80, LEARN_MAX_RATIO = 0.7, LEARN_EVERY = 4, LEARN_CAP = 300;
 const TRACKERS = [ { id:'main', label:'Motion + sound', learn:true } ];
+// Sound can add at most SOUND_CAP x the limit to the distance, so it can tip a borderline window but never fail one alone.
+const SOUND_CAP = 0.5;
+function knnScoreCapped(z, ref, k, limit){
+  const d = z.length, nm = FEATURE_NAMES.length, cap2 = (SOUND_CAP*limit)*(SOUND_CAP*limit), dist = [];
+  for(let i=0;i<ref.length;i++){
+    let sm = 0, ss = 0;
+    for(let j=0;j<d;j++){ const q = z[j]-ref[i][j]; if(j < nm) sm += q*q; else ss += q*q; }
+    dist.push(Math.sqrt(sm/d + Math.min(ss/d, cap2)));
+  }
+  dist.sort((a,b)=>a-b);
+  const m = Math.min(k, dist.length); let t = 0;
+  for(let i=0;i<m;i++) t += dist[i];
+  return t/m;
+}
 function trustStep(trust, ratio){
   const d = ratio <= 1 ? TRUST_GAIN : -(2 + 4*Math.min(ratio - 1, 1));
   return Math.max(0, Math.min(100, trust + d));
@@ -359,7 +373,8 @@ function onWindow(win, t){
     const x = win.m.concat(win.s);
     const z = zscore(x, mdl.norm);
     const ref = def.learn && S.learned.length ? mdl.Z.concat(S.learned) : mdl.Z;
-    const ratio = knnScore(z, ref, mdl.k) / (mdl.thr * S.sens);
+    const limit = mdl.thr * S.sens;
+    const ratio = knnScoreCapped(z, ref, mdl.k, limit) / limit;
     const st = S.tr[def.id], P = ev.per[def.id];
     st.ratio = ratio;
     st.trust = trustStep(st.trust, ratio);
@@ -376,7 +391,7 @@ function onWindow(win, t){
         if(!st.caughtSeg){ st.caughtSeg = true; P.caught++; P.times.push((t - ev.otherStart)/1000); logEvt(def.label + ': locked ' + ((t - ev.otherStart)/1000).toFixed(1) + ' s after hand-over'); }
       } else if(def.id === 'main') logEvt('Locked (trust below ' + TRUST_LOCK + ')');
     }
-    if(def.id === 'main'){ mainZ = z; mainRatio = ratio; }
+    if(def.id === 'main'){ mainZ = z; mainRatio = knnScore(z, ref, mdl.k) / limit; } // learning uses the uncapped distance
   });
   // keep learning the owner: only confident matches while trust is high, and only every few windows
   const main = S.tr.main;
@@ -716,6 +731,7 @@ function summaryText(){
     'Person: ' + personVal() + ', session: ' + sessionVal(),
     'Window: ' + WIN_MS/1000 + ' s, step ' + STEP_MS/1000 + ' s, model: one-class k-nearest-neighbor (k=3)',
     'Features: ' + FEATURE_NAMES.length + ' motion + ' + SOUND_NAMES.length + ' sound',
+    'Sound cap: sound adds at most ' + SOUND_CAP + 'x the limit to the distance',
     'Trust score: starts at 100, +' + TRUST_GAIN + ' per matching window, -2 to -6 per mismatch, locks below ' + TRUST_LOCK,
     'Learning: adds a window when trust >= ' + LEARN_MIN_TRUST + ' and distance <= ' + LEARN_MAX_RATIO + 'x the limit, every ' + LEARN_EVERY + 'th window, up to ' + LEARN_CAP + '. Learned now: ' + S.learned.length];
   if(mod){
